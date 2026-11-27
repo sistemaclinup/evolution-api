@@ -158,6 +158,9 @@ export class SendTemplateDto extends Metadata {
   language: string;
   components: any;
   webhookUrl?: string;
+  // Rendered template text (body with parameters already filled). When present, it is stored and forwarded
+  // (database, SEND_MESSAGE webhook, Chatwoot) instead of the "▶️template_name◀️" placeholder.
+  text?: string;
 }
 export class SendContactDto extends Metadata {
   contact: ContactMessage[];

@@ -1122,7 +1122,8 @@ export class BusinessStartupService extends ChannelStartupService {
             },
           };
           quoted ? (content.context = { message_id: quoted.id }) : content;
-          message = { conversation: `▶️${message['template']['name']}◀️` };
+          // Store the rendered text when the caller sends it; otherwise keep the template name placeholder
+          message = { conversation: message['template']['text'] || `▶️${message['template']['name']}◀️` };
           return await this.post(content, 'messages');
         }
       })();
@@ -1518,6 +1519,7 @@ export class BusinessStartupService extends ChannelStartupService {
           name: data.name,
           language: data.language,
           components: data.components,
+          text: data.text,
         },
       },
       {

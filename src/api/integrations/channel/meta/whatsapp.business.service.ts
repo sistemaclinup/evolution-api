@@ -387,7 +387,11 @@ export class BusinessStartupService extends ChannelStartupService {
       let messageRaw: any;
       let pushName: any;
 
-      if (received.contacts) pushName = received.contacts[0].profile.name;
+      // Status webhooks carry contacts without profile (#2573, same guard as develop #2514)
+      const incomingContact = received?.contacts?.[0];
+      if (incomingContact) {
+        pushName = incomingContact?.profile?.name ?? incomingContact?.name ?? incomingContact?.wa_id ?? undefined;
+      }
 
       if (received.messages) {
         const message = received.messages[0]; // Añadir esta línea para definir message
@@ -744,6 +748,7 @@ export class BusinessStartupService extends ChannelStartupService {
         });
       }
       if (received.statuses) {
+        // continue (not return): one unknown item must not drop the rest of the batch (#2700)
         for await (const item of received.statuses) {
           const key = {
             id: item.id,
@@ -751,7 +756,7 @@ export class BusinessStartupService extends ChannelStartupService {
             fromMe: this.phoneNumber === received.metadata.phone_number_id,
           };
           if (settings?.groups_ignore && key.remoteJid.includes('@g.us')) {
-            return;
+            continue;
           }
           if (key.remoteJid !== 'status@broadcast' && !key?.remoteJid?.match(/(:\d+)/)) {
             const findMessage = await this.prismaRepository.message.findFirst({
@@ -765,7 +770,7 @@ export class BusinessStartupService extends ChannelStartupService {
             });
 
             if (!findMessage) {
-              return;
+              continue;
             }
 
             if (item.message === null && item.status === undefined) {
@@ -793,7 +798,7 @@ export class BusinessStartupService extends ChannelStartupService {
                 );
               }
 
-              return;
+              continue;
             }
 
             const message: any = {

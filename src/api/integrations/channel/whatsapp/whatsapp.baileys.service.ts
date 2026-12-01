@@ -121,6 +121,7 @@ import makeWASocket, {
   MessageUserReceiptUpdate,
   MiscMessageGenerationOptions,
   ParticipantAction,
+  PossiblyExtendedCacheStore,
   prepareWAMessageMedia,
   Product,
   proto,
@@ -249,7 +250,28 @@ export class BaileysStartupService extends ChannelStartupService {
 
   private authStateProvider: AuthStateProvider;
   private readonly msgRetryCounterCache: CacheStore = new NodeCache();
-  private readonly userDevicesCache: CacheStore = new NodeCache({ stdTTL: 300000, useClones: false });
+  private readonly userDevicesCache: PossiblyExtendedCacheStore = BaileysStartupService.createUserDevicesCache();
+
+  /**
+   * Baileys calls `mset([{ key, value }])`, but node-cache expects `{ key, val }`. Passing a raw NodeCache
+   * stores every device list as `undefined`, so the cache always misses: each send re-runs the USync device
+   * query and force-refreshes the Signal sessions of LID devices (`reason=identity`), closing the open
+   * session and consuming one of the recipient's prekeys per message ("Closing session" spam in the logs).
+   * TTL matches Baileys' default for user devices (5 min) so newly linked devices are picked up.
+   */
+  private static createUserDevicesCache(): PossiblyExtendedCacheStore {
+    const cache = new NodeCache({ stdTTL: 5 * 60, useClones: false });
+
+    return {
+      get: <T>(key: string) => cache.get<T>(key),
+      set: <T>(key: string, value: T) => cache.set(key, value),
+      del: (key: string) => cache.del(key),
+      flushAll: () => cache.flushAll(),
+      mget: async <T>(keys: string[]) => cache.mget<T>(keys),
+      mset: <T>(entries: { key: string; value: T }[]) =>
+        cache.mset(entries.map(({ key, value }) => ({ key, val: value }))),
+    };
+  }
   private endSession = false;
   private logBaileys = this.configService.get<Log>('LOG').BAILEYS;
   private eventProcessingQueue: Promise<void> = Promise.resolve();

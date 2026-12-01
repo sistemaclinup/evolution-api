@@ -133,7 +133,11 @@ export class BusinessStartupService extends ChannelStartupService {
 
       this.eventHandler(content);
 
-      this.phoneNumber = createJid(content.messages ? content.messages[0].from : content.statuses[0]?.recipient_id);
+      // Some webhooks (echoes, errors, template/account updates...) carry neither messages nor statuses
+      const contactNumber = content?.messages?.[0]?.from ?? content?.statuses?.[0]?.recipient_id;
+      if (contactNumber) {
+        this.phoneNumber = createJid(contactNumber);
+      }
     } catch (error) {
       this.logger.error(error);
       throw new InternalServerErrorException(error?.toString());

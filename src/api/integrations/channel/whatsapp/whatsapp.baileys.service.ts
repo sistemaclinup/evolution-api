@@ -255,6 +255,17 @@ export class BaileysStartupService extends ChannelStartupService {
   private eventProcessingQueue: Promise<void> = Promise.resolve();
   private _lastStream515At = 0;
 
+  // Socket lifecycle guards: keep at most one live Baileys socket per instance.
+  private clientEventsUnsubscribe: (() => void) | null = null;
+  private connectInFlight: Promise<WASocket> | null = null;
+  private reconnectTimer: NodeJS.Timeout | null = null;
+  private connectionReplacedAt: number[] = [];
+
+  // Backoff for `conflict: replaced` (440). Reconnecting immediately makes two sessions with the same
+  // credentials kick each other forever, and WhatsApp ends up removing the linked device.
+  private static readonly CONNECTION_REPLACED_WINDOW_MS = 10 * 60_000;
+  private static readonly CONNECTION_REPLACED_BACKOFF_MS = [10_000, 30_000, 60_000];
+
   // Cache TTL constants (in seconds)
   private readonly MESSAGE_CACHE_TTL_SECONDS = 5 * 60; // 5 minutes - avoid duplicate message processing
   private readonly UPDATE_CACHE_TTL_SECONDS = 30 * 60; // 30 minutes - avoid duplicate status updates
@@ -275,6 +286,8 @@ export class BaileysStartupService extends ChannelStartupService {
   }
 
   public async logoutInstance() {
+    this.clearReconnectTimer();
+    this.connectionReplacedAt = [];
     this.messageProcessor.onDestroy();
     await this.client?.logout('Log out instance: ' + this.instanceName);
 
@@ -339,6 +352,102 @@ export class BaileysStartupService extends ChannelStartupService {
       base64: this.instance.qrcode?.base64,
       count: this.instance.qrcode?.count,
     };
+  }
+
+  /**
+   * `conflict: replaced` (440) means another socket with the same credentials took over this session.
+   * Reconnecting immediately would kick that socket, which would reconnect and kick us back, forever.
+   * Reconnect with backoff and stop after a few attempts inside the window. Stopping does NOT log out:
+   * the credentials stay valid and the instance can be reconnected manually.
+   */
+  private async handleConnectionReplaced(lastDisconnect: ConnectionState['lastDisconnect']) {
+    const now = Date.now();
+    this.connectionReplacedAt = this.connectionReplacedAt.filter(
+      (at) => now - at < BaileysStartupService.CONNECTION_REPLACED_WINDOW_MS,
+    );
+
+    const attempt = this.connectionReplacedAt.length;
+    const backoff = BaileysStartupService.CONNECTION_REPLACED_BACKOFF_MS;
+
+    if (attempt < backoff.length) {
+      this.connectionReplacedAt.push(now);
+      const delayMs = backoff[attempt];
+
+      this.logger.warn(
+        `Instance "${this.instance.name}" connection replaced by another session (attempt ${attempt + 1}/${backoff.length}). Reconnecting in ${delayMs / 1000}s`,
+      );
+
+      this.scheduleReconnect(delayMs);
+      return;
+    }
+
+    this.logger.error(
+      `Instance "${this.instance.name}" connection replaced ${attempt} times in ${BaileysStartupService.CONNECTION_REPLACED_WINDOW_MS / 60_000} min. ` +
+        'Another session is using the same credentials (another server/container?). Auto-reconnect stopped.',
+    );
+
+    this.clearReconnectTimer();
+    this.connectionReplacedAt = [];
+
+    await this.prismaRepository.instance.update({
+      where: { id: this.instanceId },
+      data: {
+        connectionStatus: 'close',
+        disconnectionAt: new Date(),
+        disconnectionReasonCode: DisconnectReason.connectionReplaced,
+        disconnectionObject: JSON.stringify(lastDisconnect),
+      },
+    });
+
+    this.sendDataWebhook(Events.STATUS_INSTANCE, {
+      instance: this.instance.name,
+      status: 'closed',
+      disconnectionAt: new Date(),
+      disconnectionReasonCode: DisconnectReason.connectionReplaced,
+      disconnectionObject: JSON.stringify(lastDisconnect),
+    });
+
+    this.sendDataWebhook(Events.CONNECTION_UPDATE, { instance: this.instance.name, ...this.stateConnection });
+  }
+
+  private scheduleReconnect(delayMs: number) {
+    this.clearReconnectTimer();
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      this.connectToWhatsapp(this.phoneNumber).catch((error) =>
+        this.logger.error({ message: 'Scheduled reconnect failed', error: error?.toString() }),
+      );
+    }, delayMs);
+  }
+
+  private clearReconnectTimer() {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  /**
+   * Detach and close the current socket before replacing it. Listeners are removed first so the
+   * `close` emitted by `end()` does not trigger another reconnect, and an orphaned socket can never
+   * keep running with the same credentials (which is what produces `conflict: replaced` loops).
+   */
+  private teardownClient(reason: string) {
+    const oldClient = this.client;
+
+    this.clientEventsUnsubscribe?.();
+    this.clientEventsUnsubscribe = null;
+
+    if (!oldClient) return;
+
+    try {
+      oldClient.ws?.removeAllListeners?.('CB:call');
+      oldClient.ws?.removeAllListeners?.('CB:ack,class:call');
+      oldClient.ws?.removeAllListeners?.('CB:stream:error');
+      oldClient.end(new Error(reason));
+    } catch (error) {
+      this.logger.verbose({ message: 'Error while tearing down previous socket', error: error?.toString() });
+    }
   }
 
   private async connectionUpdate({ qr, connection, lastDisconnect }: Partial<ConnectionState>) {
@@ -451,7 +560,9 @@ export class BaileysStartupService extends ChannelStartupService {
         instanceName: this.instance.name,
       });
 
-      if (shouldReconnect) {
+      if (statusCode === DisconnectReason.connectionReplaced) {
+        await this.handleConnectionReplaced(lastDisconnect);
+      } else if (shouldReconnect) {
         await this.connectToWhatsapp(this.phoneNumber);
       } else {
         this.sendDataWebhook(Events.STATUS_INSTANCE, {
@@ -480,6 +591,7 @@ export class BaileysStartupService extends ChannelStartupService {
           );
         }
 
+        this.clearReconnectTimer();
         this.eventEmitter.emit('logout.instance', this.instance.name, 'inner');
         this.client?.ws?.close();
         this.client.end(new Error('Close connection'));
@@ -719,6 +831,9 @@ export class BaileysStartupService extends ChannelStartupService {
 
     this.endSession = false;
 
+    this.clearReconnectTimer();
+    this.teardownClient('Replaced by a new socket');
+
     this.client = makeWASocket(socketConfig);
 
     if (this.localSettings.wavoipToken && this.localSettings.wavoipToken.length > 0) {
@@ -751,25 +866,40 @@ export class BaileysStartupService extends ChannelStartupService {
   }
 
   public async connectToWhatsapp(number?: string): Promise<WASocket> {
-    try {
-      this.loadChatwoot();
-      this.loadSettings();
-      this.loadWebhook();
-      this.loadProxy();
-
-      // Remontar o messageProcessor para garantir que está funcionando após reconexão
-      this.messageProcessor.mount({
-        onMessageReceive: this.messageHandle['messages.upsert'].bind(this),
-      });
-
-      return await this.createClient(number);
-    } catch (error) {
-      this.logger.error(error);
-      throw new InternalServerErrorException(error?.toString());
+    // Concurrent callers (auto-reconnect on close, /instance/connect, restart, monitor) share the same
+    // in-flight connection instead of each creating its own socket with the same credentials.
+    if (this.connectInFlight) {
+      this.logger.warn(`Instance "${this.instance.name}" connection already in progress, reusing it`);
+      return this.connectInFlight;
     }
+
+    this.connectInFlight = (async () => {
+      try {
+        this.loadChatwoot();
+        this.loadSettings();
+        this.loadWebhook();
+        this.loadProxy();
+
+        // Remontar o messageProcessor para garantir que está funcionando após reconexão
+        this.messageProcessor.mount({
+          onMessageReceive: this.messageHandle['messages.upsert'].bind(this),
+        });
+
+        return await this.createClient(number);
+      } catch (error) {
+        this.logger.error(error);
+        throw new InternalServerErrorException(error?.toString());
+      }
+    })().finally(() => {
+      this.connectInFlight = null;
+    });
+
+    return this.connectInFlight;
   }
 
   public async reloadConnection(): Promise<WASocket> {
+    if (this.connectInFlight) return this.connectInFlight;
+
     try {
       return await this.createClient(this.phoneNumber);
     } catch (error) {
@@ -1681,11 +1811,19 @@ export class BaileysStartupService extends ChannelStartupService {
             message.messageId = findMessage.id;
           }
 
+          // Some updates (e.g. revokes) arrive with a key without remoteJid. MessageUpdate.remoteJid is
+          // required, so fall back to the alt JID or the stored original message.
+          if (!message.remoteJid) {
+            message.remoteJid = key?.remoteJidAlt || findMessage?.key?.remoteJid;
+          }
+
+          const canSaveMessageUpdate =
+            this.configService.get<Database>('DATABASE').SAVE_DATA.MESSAGE_UPDATE && !!message.remoteJid;
+
           if (update.message === null && update.status === undefined) {
             this.sendDataWebhook(Events.MESSAGES_DELETE, { ...key, status: 'DELETED' });
 
-            if (this.configService.get<Database>('DATABASE').SAVE_DATA.MESSAGE_UPDATE)
-              await this.prismaRepository.messageUpdate.create({ data: message });
+            if (canSaveMessageUpdate) await this.prismaRepository.messageUpdate.create({ data: message });
 
             if (this.configService.get<Chatwoot>('CHATWOOT').ENABLED && this.localChatwoot?.enabled) {
               this.chatwootService.eventWhatsapp(
@@ -1730,7 +1868,7 @@ export class BaileysStartupService extends ChannelStartupService {
 
           this.sendDataWebhook(Events.MESSAGES_UPDATE, message);
 
-          if (this.configService.get<Database>('DATABASE').SAVE_DATA.MESSAGE_UPDATE) {
+          if (canSaveMessageUpdate) {
             // eslint-disable-next-line @typescript-eslint/no-unused-vars
             const { message: _msg, ...messageData } = message;
             await this.prismaRepository.messageUpdate.create({ data: messageData });
@@ -1902,8 +2040,17 @@ export class BaileysStartupService extends ChannelStartupService {
   };
 
   private eventHandler() {
-    this.client.ev.process(async (events) => {
+    const client = this.client;
+
+    this.clientEventsUnsubscribe = client.ev.process(async (events) => {
       this.eventProcessingQueue = this.eventProcessingQueue.then(async () => {
+        // Events are queued, so a connection.update from a socket that was already replaced can be
+        // processed after the new one exists. Acting on it would reconnect/log out the healthy socket.
+        if (client !== this.client && events['connection.update']) {
+          this.logger.verbose('Ignoring connection.update from a replaced socket');
+          delete events['connection.update'];
+        }
+
         try {
           if (!this.endSession) {
             const database = this.configService.get<Database>('DATABASE');

@@ -1,8 +1,51 @@
 diff --git a/node_modules/baileys/lib/Socket/messages-recv.js b/node_modules/baileys/lib/Socket/messages-recv.js
-index f2003ac..f6ef9e0 100644
+index f2003ac..2d952c7 100644
 --- a/node_modules/baileys/lib/Socket/messages-recv.js
 +++ b/node_modules/baileys/lib/Socket/messages-recv.js
-@@ -1576,11 +1576,25 @@ export const makeMessagesRecvSocket = (config) => {
+@@ -18,7 +18,7 @@ function isValidEnforcementType(value) {
+     return typeof value === 'string' && ENFORCEMENT_TYPE_VALUES.has(value);
+ }
+ export const makeMessagesRecvSocket = (config) => {
+-    const { logger, retryRequestDelayMs, maxMsgRetryCount, getMessage, shouldIgnoreJid, enableAutoSessionRecreation } = config;
++    const { logger, retryRequestDelayMs, maxMsgRetryCount, getMessage, getMessageRemoteJid, shouldIgnoreJid, enableAutoSessionRecreation } = config;
+     const sock = makeMessagesSocket(config);
+     const { userDevicesCache, devicesMutex, ev, authState, ws, messageMutex, notificationMutex, receiptMutex, signalRepository, query, upsertMessage, resyncAppState, onUnexpectedError, assertSessions, sendNode, relayMessage, sendReceipt, uploadPreKeys, sendPeerDataOperationMessage, messageRetryManager, registerSocketEndHandler, issuePrivacyTokens, fetchAccountReachoutTimelock, placeholderResendCache } = sock;
+     const getLIDForPN = signalRepository.lidMapping.getLIDForPN.bind(signalRepository.lidMapping);
+@@ -1038,6 +1038,33 @@ export const makeMessagesRecvSocket = (config) => {
+         await msgRetryCache.set(key, newValue);
+     };
+     const sendMessagesAgain = async (key, ids, retryNode, receiptNode) => {
++        // A retry receipt from one of our own devices may come without a `recipient`
++        // attribute, so handleReceipt can't tell which chat the message belongs to.
++        // Resolve it per message id from the app's store; without it relayMessage
++        // crashes on jidDecode(undefined).
++        if (!key.remoteJid) {
++            const byJid = new Map();
++            for (const id of ids) {
++                if (!id)
++                    continue;
++                let jid;
++                try {
++                    jid = await getMessageRemoteJid?.(id);
++                }
++                catch (error) {
++                    logger.warn({ error, id }, 'failed to resolve remoteJid for retry');
++                }
++                if (!jid) {
++                    logger.debug({ id, participant: key.participant }, 'recv retry request, but chat of message is unknown');
++                    continue;
++                }
++                byJid.set(jid, [...(byJid.get(jid) || []), id]);
++            }
++            for (const [jid, jidIds] of byJid) {
++                await sendMessagesAgain({ ...key, remoteJid: jid }, jidIds, retryNode, receiptNode);
++            }
++            return;
++        }
+         const remoteJid = key.remoteJid;
+         const participant = key.participant || remoteJid;
+         const retryCount = +retryNode.attrs.count || 1;
+@@ -1576,11 +1603,25 @@ export const makeMessagesRecvSocket = (config) => {
              return exec(node, false).catch(err => onUnexpectedError(err, identifier));
          }
      };
@@ -29,7 +72,7 @@ index f2003ac..f6ef9e0 100644
      ]), {
          isWsOpen: () => ws.isOpen,
          onUnexpectedError,
-@@ -1621,6 +1635,10 @@ export const makeMessagesRecvSocket = (config) => {
+@@ -1621,6 +1662,10 @@ export const makeMessagesRecvSocket = (config) => {
      ws.on('CB:notification', async (node) => {
          await processNode('notification', node, 'handling notification', handleNotification);
      });
@@ -40,3 +83,20 @@ index f2003ac..f6ef9e0 100644
      ws.on('CB:ack,class:message', (node) => {
          handleBadAck(node).catch(error => onUnexpectedError(error, 'handling bad ack'));
      });
+diff --git a/node_modules/baileys/lib/Types/Socket.d.ts b/node_modules/baileys/lib/Types/Socket.d.ts
+index f9623cb..c078829 100644
+--- a/node_modules/baileys/lib/Types/Socket.d.ts
++++ b/node_modules/baileys/lib/Types/Socket.d.ts
+@@ -129,6 +129,12 @@ export type SocketConfig = {
+      * (solves the "this message can take a while" issue) can be retried
+      * */
+     getMessage: (key: WAMessageKey) => Promise<proto.IMessage | undefined>;
++    /**
++     * resolve the chat (remoteJid) of a message you sent, by its id.
++     * Retry receipts from your own devices may arrive without a `recipient`,
++     * leaving the chat unknown; this lets the message be re-sent anyway.
++     * */
++    getMessageRemoteJid?: (id: string) => Promise<string | undefined>;
+     /** cached group metadata, use to prevent redundant requests to WA & speed up msg sending */
+     cachedGroupMetadata: (jid: string) => Promise<GroupMetadata | undefined>;
+     makeSignalRepository: (auth: SignalAuthState, logger: ILogger, pnToLIDFunc?: (jids: string[]) => Promise<LIDMapping[] | undefined>) => SignalRepositoryWithLIDStore;

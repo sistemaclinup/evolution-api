@@ -711,6 +711,24 @@ export class BaileysStartupService extends ChannelStartupService {
     }
   }
 
+  // Used by Baileys to re-send a message when one of our own devices asks for a
+  // retry without telling which chat the message belongs to (see patches/).
+  private async getMessageRemoteJid(id: string): Promise<string | undefined> {
+    try {
+      const rows = (await this.prismaRepository.$queryRaw`
+        SELECT "key"->>'remoteJid' AS "remoteJid" FROM "Message"
+        WHERE "instanceId" = ${this.instanceId}
+        AND "key"->>'id' = ${id}
+        LIMIT 1
+      `) as { remoteJid: string | null }[];
+
+      return rows[0]?.remoteJid || undefined;
+    } catch (error) {
+      this.logger.warn(`Failed to resolve remoteJid of message ${id}: ${error?.toString()}`);
+      return undefined;
+    }
+  }
+
   private async defineAuthState() {
     const db = this.configService.get<Database>('DATABASE');
     const cache = this.configService.get<CacheConf>('CACHE');
@@ -805,6 +823,7 @@ export class BaileysStartupService extends ChannelStartupService {
       msgRetryCounterCache: this.msgRetryCounterCache,
       generateHighQualityLinkPreview: true,
       getMessage: async (key) => (await this.getMessage(key)) as Promise<proto.IMessage>,
+      getMessageRemoteJid: async (id) => this.getMessageRemoteJid(id),
       ...browserOptions,
       markOnlineOnConnect: this.localSettings.alwaysOnline,
       retryRequestDelayMs: 350,

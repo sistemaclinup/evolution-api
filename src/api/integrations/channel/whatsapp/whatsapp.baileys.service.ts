@@ -156,7 +156,15 @@ import { v4 } from 'uuid';
 
 import { BaileysMessageProcessor } from './baileysMessage.processor';
 import { buildInteractiveBizNode } from './helpers/interactiveMessage.helper';
+import { jidType, PROFILE_PICTURE_LOOKUP_TIMEOUT_MS, ProfilePictureRefresher } from './profilePictureRefresher';
 import { useVoiceCallsBaileys } from './voiceCalls/useVoiceCallsBaileys';
+
+/** Correlates one `ev.process` batch across the queue logs. */
+interface EventBatchTrace {
+  seq: number;
+  enqueuedAt: number;
+  events: string;
+}
 
 export interface ExtendedIMessageKey extends proto.IMessageKey {
   remoteJidAlt?: string;
@@ -275,6 +283,35 @@ export class BaileysStartupService extends ChannelStartupService {
   private endSession = false;
   private logBaileys = this.configService.get<Log>('LOG').BAILEYS;
   private eventProcessingQueue: Promise<void> = Promise.resolve();
+  // Observability of the queue above: batches queued or running, and a sequence number for log correlation.
+  private eventQueueDepth = 0;
+  private eventBatchSeq = 0;
+  // A batch (or message) that waited or ran at least this long is logged as WARN instead of INFO.
+  private static readonly SLOW_EVENT_BATCH_MS = 10_000;
+
+  // Profile pictures are looked up outside the queue above (see profilePictureRefresher.ts).
+  private readonly profilePictureRefresher = new ProfilePictureRefresher({
+    fetchUrl: async (remoteJid) => {
+      if (this.endSession || !this.client) {
+        throw new Error('WhatsApp session not available');
+      }
+
+      return this.client.profilePictureUrl(createJid(remoteJid), 'image', PROFILE_PICTURE_LOOKUP_TIMEOUT_MS);
+    },
+    persistUrl: async (remoteJid, url) => {
+      await this.prismaRepository.contact.updateMany({
+        where: { remoteJid, instanceId: this.instanceId },
+        data: { profilePicUrl: url },
+      });
+    },
+    logger: {
+      info: (value) => this.logger.info(value),
+      warn: (value) => this.logger.warn(value),
+      verbose: (value) => this.logger.verbose(value),
+      debug: (value) => this.logger.debug(value),
+    },
+  });
+
   private _lastStream515At = 0;
 
   // Socket lifecycle guards: keep at most one live Baileys socket per instance.
@@ -1096,13 +1133,28 @@ export class BaileysStartupService extends ChannelStartupService {
     },
 
     'contacts.update': async (contacts: Partial<Contact>[]) => {
+      // Same as messages.upsert: nothing here waits for the picture. The webhook carries the stored picture, the
+      // essential data is written right away, and the lookup is scheduled in the background.
+      const remoteJids = contacts.map((contact) => contact.id).filter(Boolean);
+      const storedPictures = new Map<string, string | null>();
+      try {
+        const stored = await this.prismaRepository.contact.findMany({
+          where: { instanceId: this.instanceId, remoteJid: { in: remoteJids } },
+          select: { remoteJid: true, profilePicUrl: true },
+        });
+        stored.forEach((contact) => storedPictures.set(contact.remoteJid, contact.profilePicUrl));
+      } catch (error) {
+        // The webhook still goes out, with null, as it did when a lookup failed.
+        this.logger.warn(`[profile-picture] stored pictures not read for contacts.update: ${error?.message ?? error}`);
+      }
+
       const contactsRaw: { remoteJid: string; pushName?: string; profilePicUrl?: string; instanceId: string }[] = [];
-      for await (const contact of contacts) {
+      for (const contact of contacts) {
         this.logger.debug(`Updating contact: ${JSON.stringify(contact, null, 2)}`);
         contactsRaw.push({
           remoteJid: contact.id,
           pushName: contact?.name ?? contact?.verifiedName,
-          profilePicUrl: (await this.profilePicture(contact.id)).profilePictureUrl,
+          profilePicUrl: storedPictures.get(contact.id) ?? null,
           instanceId: this.instanceId,
         });
       }
@@ -1110,14 +1162,20 @@ export class BaileysStartupService extends ChannelStartupService {
       this.sendDataWebhook(Events.CONTACTS_UPDATE, contactsRaw);
 
       if (this.configService.get<Database>('DATABASE').SAVE_DATA.CONTACTS) {
-        const updateTransactions = contactsRaw.map((contact) =>
-          this.prismaRepository.contact.upsert({
+        const updateTransactions = contactsRaw.map((contact) => {
+          // Essential data only; the stored picture is only changed by the background lookup.
+          const data = { remoteJid: contact.remoteJid, pushName: contact.pushName, instanceId: contact.instanceId };
+
+          return this.prismaRepository.contact.upsert({
             where: { remoteJid_instanceId: { remoteJid: contact.remoteJid, instanceId: contact.instanceId } },
-            create: contact,
-            update: contact,
-          }),
-        );
+            create: data,
+            update: data,
+          });
+        });
         await this.prismaRepository.$transaction(updateTransactions);
+
+        // After the commit, so the background write finds the rows created above.
+        contactsRaw.forEach((contact) => this.profilePictureRefresher.refresh(contact.remoteJid, 'contacts.update'));
       }
 
       //const usersContacts = contactsRaw.filter((c) => c.remoteJid.includes('@s.whatsapp'));
@@ -1283,6 +1341,7 @@ export class BaileysStartupService extends ChannelStartupService {
     'messages.upsert': async (
       { messages, type, requestId }: { messages: WAMessage[]; type: MessageUpsertType; requestId?: string },
       settings: any,
+      trace?: EventBatchTrace,
     ) => {
       try {
         for (const received of messages) {
@@ -1557,6 +1616,7 @@ export class BaileysStartupService extends ChannelStartupService {
             // eslint-disable-next-line @typescript-eslint/no-unused-vars
             const { pollUpdates, ...messageData } = messageRaw;
             const msg = await this.prismaRepository.message.create({ data: messageData });
+            this.traceMessagePersisted(received, messageRaw.messageType, trace);
 
             const { remoteJid } = received.key;
             const timestamp = msg.messageTimestamp;
@@ -1701,8 +1761,18 @@ export class BaileysStartupService extends ChannelStartupService {
           } = {
             remoteJid: received.key.remoteJid,
             pushName: received.key.fromMe ? '' : received.key.fromMe == null ? '' : received.pushName,
-            profilePicUrl: (await this.profilePicture(received.key.remoteJid)).profilePictureUrl,
+            // The picture is no longer looked up here: waiting for it (up to 60 s when WhatsApp does not answer)
+            // held every following event of the instance. Payloads keep the field with the stored value, and the
+            // background lookup scheduled below updates it.
+            profilePicUrl: contact?.profilePicUrl ?? null,
             instanceId: this.instanceId,
+          };
+
+          // Essential contact data written in this flow; the stored picture is only changed by the background lookup.
+          const contactData = {
+            remoteJid: contactRaw.remoteJid,
+            pushName: contactRaw.pushName,
+            instanceId: contactRaw.instanceId,
           };
 
           if (contactRaw.remoteJid === 'status@broadcast') {
@@ -1731,24 +1801,28 @@ export class BaileysStartupService extends ChannelStartupService {
               );
             }
 
-            if (this.configService.get<Database>('DATABASE').SAVE_DATA.CONTACTS)
+            if (this.configService.get<Database>('DATABASE').SAVE_DATA.CONTACTS) {
               await this.prismaRepository.contact.upsert({
                 where: { remoteJid_instanceId: { remoteJid: contactRaw.remoteJid, instanceId: contactRaw.instanceId } },
-                create: contactRaw,
-                update: contactRaw,
+                create: contactData,
+                update: contactData,
               });
+              this.profilePictureRefresher.refresh(contactRaw.remoteJid, 'messages.upsert', received.key.id);
+            }
 
             continue;
           }
 
           this.sendDataWebhook(Events.CONTACTS_UPSERT, contactRaw);
 
-          if (this.configService.get<Database>('DATABASE').SAVE_DATA.CONTACTS)
+          if (this.configService.get<Database>('DATABASE').SAVE_DATA.CONTACTS) {
             await this.prismaRepository.contact.upsert({
               where: { remoteJid_instanceId: { remoteJid: contactRaw.remoteJid, instanceId: contactRaw.instanceId } },
-              update: contactRaw,
-              create: contactRaw,
+              update: contactData,
+              create: contactData,
             });
+            this.profilePictureRefresher.refresh(contactRaw.remoteJid, 'messages.upsert', received.key.id);
+          }
         }
       } catch (error) {
         this.logger.error(error);
@@ -2084,7 +2158,9 @@ export class BaileysStartupService extends ChannelStartupService {
     const client = this.client;
 
     this.clientEventsUnsubscribe = client.ev.process(async (events) => {
+      const batch = this.traceEventBatchQueued(events);
       this.eventProcessingQueue = this.eventProcessingQueue.then(async () => {
+        const batchStartedAt = Date.now();
         // Events are queued, so a connection.update from a socket that was already replaced can be
         // processed after the new one exists. Acting on it would reconnect/log out the healthy socket.
         if (client !== this.client && events['connection.update']) {
@@ -2133,7 +2209,7 @@ export class BaileysStartupService extends ChannelStartupService {
               const payload = events['messages.upsert'];
 
               // this.messageProcessor.processMessage(payload, settings);
-              await this.messageHandle['messages.upsert'](payload, settings);
+              await this.messageHandle['messages.upsert'](payload, settings, batch);
             }
 
             if (events['messages.update']) {
@@ -2224,9 +2300,71 @@ export class BaileysStartupService extends ChannelStartupService {
           }
         } catch (error) {
           this.logger.error(error);
+        } finally {
+          this.traceEventBatchDone(batch, batchStartedAt);
         }
       });
     });
+  }
+
+  // Never throws: a failure here would drop the batch before it reaches the queue.
+  private traceEventBatchQueued(events: Record<string, unknown>): EventBatchTrace {
+    const trace: EventBatchTrace = { seq: ++this.eventBatchSeq, enqueuedAt: Date.now(), events: '' };
+    this.eventQueueDepth++;
+
+    try {
+      trace.events = Object.keys(events ?? {}).join(',');
+      this.logger.verbose(`[queue] enqueued batch=${trace.seq} depth=${this.eventQueueDepth} events=${trace.events}`);
+    } catch {
+      // logging only
+    }
+
+    return trace;
+  }
+
+  private traceEventBatchDone(trace: EventBatchTrace, startedAt: number) {
+    this.eventQueueDepth = Math.max(0, this.eventQueueDepth - 1);
+
+    try {
+      const waitMs = startedAt - trace.enqueuedAt;
+      const processMs = Date.now() - startedAt;
+      const line =
+        `[queue] processed batch=${trace.seq} events=${trace.events} wait_ms=${waitMs} process_ms=${processMs} ` +
+        `depth=${this.eventQueueDepth} photo_pending=${this.profilePictureRefresher.pending} ` +
+        `photo_active=${this.profilePictureRefresher.active}`;
+
+      if (
+        waitMs >= BaileysStartupService.SLOW_EVENT_BATCH_MS ||
+        processMs >= BaileysStartupService.SLOW_EVENT_BATCH_MS
+      ) {
+        this.logger.warn(line);
+      } else {
+        this.logger.info(line);
+      }
+    } catch {
+      // logging only
+    }
+  }
+
+  private traceMessagePersisted(received: WAMessage, messageType: string, trace?: EventBatchTrace) {
+    try {
+      const persistedAt = Date.now();
+      const waTimestampMs = Number(received.messageTimestamp) * 1000;
+      const eventToPersistMs = trace ? persistedAt - trace.enqueuedAt : null;
+      const waToPersistMs = Number.isFinite(waTimestampMs) && waTimestampMs > 0 ? persistedAt - waTimestampMs : null;
+      const line =
+        `[queue] message persisted batch=${trace?.seq ?? '-'} id=${received.key?.id} ` +
+        `jid_type=${jidType(received.key?.remoteJid)} from_me=${!!received.key?.fromMe} type=${messageType} ` +
+        `event_to_persist_ms=${eventToPersistMs ?? '-'} wa_to_persist_ms=${waToPersistMs ?? '-'}`;
+
+      if ((eventToPersistMs ?? 0) >= BaileysStartupService.SLOW_EVENT_BATCH_MS) {
+        this.logger.warn(line);
+      } else {
+        this.logger.info(line);
+      }
+    } catch {
+      // logging only
+    }
   }
 
   private historySyncNotification(msg: proto.Message.IHistorySyncNotification) {
